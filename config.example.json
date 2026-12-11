@@ -1,0 +1,33 @@
+{
+  "_说明": "双击 axhu_login.exe 走一遍向导会自动生成 config.json，一般不需要手改这个文件。",
+  "_说明2": "wlan_ac_ip / wlan_ac_name 留空表示自动探测；换宿舍或教学楼后菜单 7 会重新抓。",
+
+  "username": "你的手机号(11位)",
+  "password": "你的校园网密码",
+  "carrier": "telecom",
+
+  "portal_hosts": ["10.2.255.26", "10.2.255.25"],
+  "portal_port": 801,
+  "portal_path": "/eportal",
+
+  "account_prefix": "",
+  "terminal_type": "1",
+  "wlan_ac_ip": "",
+  "wlan_ac_name": "",
+  "wlan_user_mac": "",
+  "js_version": "4.1.3",
+
+  "hijack_host": "10.2.255.26",
+  "hijack_port": 80,
+  "hijack_path": "/a79.htm",
+
+  "service": "",
+  "interval": 30,
+  "probe_url": "http://connect.rom.miui.com/generate_204",
+  "probe_expect_status": 204,
+  "fallback_probe": "https://www.baidu.com/",
+  "timeout": 4,
+  "max_backoff": 300,
+  "log_file": "axhu_login.log",
+  "log_max_bytes": 2097152
+}
