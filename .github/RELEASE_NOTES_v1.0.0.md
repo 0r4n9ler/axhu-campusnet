@@ -29,8 +29,9 @@
 - **一个账号同时只能一台设备在线**，后登录会踢掉前一个。
 - `axhu_daemon.exe` 双击没反应是正常的，它只给开机自启用。
 
-失败时程序会直接说是哪一环错了（账号 / 密码 / 运营商 / 不在校园网），
-完整说明和排查步骤见 **<https://github.com/0r4n9ler/axhu-campusnet/blob/main/docs/%E6%B3%A8%E6%84%8F%E4%BA%8B%E9%A1%B9.md>**。
+失败时程序会直接说是哪一环错了（账号 / 密码 / 运营商 / 不在校园网）。
+
+**代理规则、随机 MAC、多设备踢号、换网重探测、失败排查、彻底卸载 → [docs/注意事项.md](https://github.com/0r4n9ler/axhu-campusnet/blob/main/docs/%E6%B3%A8%E6%84%8F%E4%BA%8B%E9%A1%B9.md)**
 
 <details>
 <summary>核对 SHA256（可选）</summary>
