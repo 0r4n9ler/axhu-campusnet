@@ -80,13 +80,23 @@ axhu-campusnet/
 
 **<https://github.com/0r4n9ler/axhu-campusnet/releases/latest>**
 
-下载 `AXHU-CampusNet-v1.0.0-win64.zip`（约 28 MB），解压得到：
+下载两个包（主包就够用，抓包器是按需的）：
+
+| 文件 | 体积 | 说明 |
+|---|---|---|
+| `AXHU-CampusNet-v1.0.0-win64.zip` | 14.4 MB | **主包**，解压得到 `AXHU-CampusNet\` |
+| `AXHU-CampusNet-v1.0.0-capture.zip` | 13.0 MB | 可选，抓包器单独一个包 |
+
+> 拆两个包是被逼的：GitHub 网页端上传附件上限 **25 MB**，完整包 27.4 MB 会被挡掉，
+> 而 `axhu_capture.exe` 一个就占 13.1 MB。两个包解压到同一个目录即可合并。
+
+解压后：
 
 ```
 AXHU-CampusNet\
 ├── axhu_login.exe        ← 双击这个
 ├── axhu_daemon.exe          无控制台的同一程序，只给计划任务用（双击没反应是正常的）
-├── axhu_capture.exe         抓包器，一般用不到
+├── axhu_capture.exe         抓包器（在 capture.zip 里，需要抓包时才补进来）
 ├── 0-首次配置向导.bat        重跑向导，等同 axhu_login.exe --setup
 ├── 1-检查状态.bat  …  8 号   高级操作用，平时双击 exe 就够
 ├── config.json              向导会自动写（发布包里是空账号，不会带别人的账号）
@@ -96,8 +106,14 @@ AXHU-CampusNet\
 
 发布包里的 `config.json` 账号密码是**空的**，所以第一次运行一定会进向导。
 
-> SHA256 校验值随包附带：`AXHU-CampusNet-v1.0.0-win64.zip.sha256`
-> 想核对就 `certutil -hashfile AXHU-CampusNet-v1.0.0-win64.zip SHA256`。
+> SHA256（GitHub 会显示在附件旁边，也可核对）：
+>
+> ```
+> 87267d730acada07cdbc4336562dbda0d77c1a471c1593d579bfaa3d9d356cf1  win64.zip
+> b911b67d8fed108e4ce09cdff6c03f35e6c855abd1739bfc40a11905af693df4  capture.zip
+> ```
+>
+> 核对：`certutil -hashfile AXHU-CampusNet-v1.0.0-win64.zip SHA256`
 
 #### 第一次使用（只有 3 个问题）
 
@@ -365,7 +381,13 @@ python build_release.py      # 组装发布包 + 打 zip + 出 SHA256
 1. 把 `config.json` 里的**账号 / 密码 / 运营商 / 本机 MAC 清空**再放进发布包
    —— 发布版绝不能带打包者自己的凭据，空账号会让首次运行稳定进向导
 2. 生成 GBK 编码的 `.bat`、带 UTF-8 BOM 的 `.ps1`（否则中文必乱）
-3. 输出 `release/AXHU-CampusNet-v1.0.0-win64.zip` 和同名 `.sha256`
+3. 输出两个 zip 及各自的 `.sha256`
+   - `release/AXHU-CampusNet-v1.0.0-win64.zip`（主包，约 14.4 MB）
+   - `release/AXHU-CampusNet-v1.0.0-capture.zip`（抓包器，约 13.0 MB）
+
+   为什么要拆：GitHub 网页端上传附件上限 25 MB，完整包 27.4 MB 会被前端直接拒绝
+   （`File size too big: 25 MB are allowed`）。`axhu_capture.exe` 一个占 13.1 MB，
+   拆出去后两个包都能网页直传。
 
 `--hidden-import interactive` 建议显式加上。`interactive` 是在 `main()` 里延迟
 import 的（避免和主模块循环引用），PyInstaller 静态分析通常能扫到，但加一行更保险。

@@ -19,6 +19,7 @@ DIST = ROOT / "dist"
 OUT = ROOT / "release" / "AXHU-CampusNet"
 VERSION = "1.0.0"
 ZIP = ROOT / "release" / ("AXHU-CampusNet-v%s-win64.zip" % VERSION)
+ZIP_CAPTURE = ROOT / "release" / ("AXHU-CampusNet-v%s-capture.zip" % VERSION)
 
 # --- 文本模板 --------------------------------------------------------------
 
@@ -383,27 +384,42 @@ def main() -> int:
         len([f for f in OUT.rglob("*") if f.is_file()]), total / 1048576))
 
     # 打 zip: 解压出来是 AXHU-CampusNet/ 一个文件夹, 不会把文件撒一地
+    #
+    # 分成两个包是因为 GitHub 网页端上传附件硬上限 25 MB:
+    #   完整包 27.4 MB -> 直接被前端挡掉 ("File size too big: 25 MB are allowed")
+    #   axhu_capture.exe 一个就 13.1 MB, 而它只是可选的抓包工具
+    # 拆开后主包约 15 MB、抓包器包约 13 MB, 都能网页直传, 功能一个不少。
+    all_files = [f for f in sorted(OUT.rglob("*")) if f.is_file()]
+    capture_names = {"axhu_capture.exe", "抓包器说明.md"}
+    main_files = [f for f in all_files
+                  if f.name not in capture_names]
+    cap_files = [f for f in all_files
+                 if f.name in capture_names]
+
     ZIP.parent.mkdir(parents=True, exist_ok=True)
-    if ZIP.exists():
-        ZIP.unlink()
-    with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for f in sorted(OUT.rglob("*")):
-            if f.is_file():
+    for path, files in ((ZIP, main_files), (ZIP_CAPTURE, cap_files)):
+        if path.exists():
+            path.unlink()
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for f in files:
                 z.write(f, "%s/%s" % (OUT.name, f.relative_to(OUT).as_posix()))
 
-    h = hashlib.sha256()
-    with open(ZIP, "rb") as fp:
-        for chunk in iter(lambda: fp.read(1048576), b""):
-            h.update(chunk)
-    digest = h.hexdigest()
+        h = hashlib.sha256()
+        with open(path, "rb") as fp:
+            for chunk in iter(lambda: fp.read(1048576), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
 
-    print("\nzip: %s" % ZIP)
-    print("体积: %.1f MB" % (ZIP.stat().st_size / 1048576))
-    print("SHA256: %s" % digest)
-    # 必须用 \n 而不是平台默认换行: CRLF 会让 sha256sum 把文件名带成 "xxx.zip\r"
-    with open(ZIP.parent / (ZIP.name + ".sha256"), "w", encoding="ascii", newline="\n") as f:
-        f.write("%s  %s\n" % (digest, ZIP.name))
-    print("校验: %s.sha256" % ZIP.name)
+        size_mb = path.stat().st_size / 1048576
+        print("\nzip: %s" % path.name)
+        print("  文件数: %d    体积: %.1f MB%s" % (
+            len(files), size_mb,
+            "  [超 25 MB, 网页端传不上去]" if size_mb > 25 else ""))
+        print("  SHA256: %s" % digest)
+        # 必须用 \n 而不是平台默认换行: CRLF 会让 sha256sum 把文件名带成 "xxx.zip\r"
+        with open(path.parent / (path.name + ".sha256"), "w",
+                  encoding="ascii", newline="\n") as f:
+            f.write("%s  %s\n" % (digest, path.name))
     return 0
 
 
