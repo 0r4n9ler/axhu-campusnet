@@ -270,7 +270,7 @@ README_TXT = r'''========================================================
   install_startup.ps1  开机自启的安装/卸载脚本(被 4、5 号 bat 调用)
   0-首次配置向导.bat  重跑配置向导, 等同 axhu_login.exe --setup
   1-8 号 .bat       双击就能用的操作入口 (高级用法, 平时双击 exe 就够)
-  docs\             调研报告与抓包器详细说明
+  docs\             注意事项(先看这个) / 调研报告 / 抓包器说明
 
 【日志】
   axhu_login.log    每次认证的完整记录, 排错看这个
@@ -370,6 +370,12 @@ def main() -> int:
     write_text(OUT / "install_startup.ps1", INSTALL_PS1, "utf-8-sig", crlf=True)
     write_text(OUT / "使用说明.txt", README_TXT, "utf-8-sig", crlf=True)
     write_text(OUT / "docs" / "抓包器说明.md", CAPTURE_DOC, "utf-8")
+
+    # 使用注意事项: 代理 / 随机MAC / 踢号 / 失败提示 / 卸载, Release 页只留三步上手
+    notice = ROOT / "docs" / "注意事项.md"
+    if notice.exists():
+        shutil.copy2(notice, OUT / "docs" / notice.name)
+        print("  + docs/%s" % notice.name)
 
     report = ROOT / "校园网自动连接调研_AXHU_2026-12-11.md"
     if report.exists():
