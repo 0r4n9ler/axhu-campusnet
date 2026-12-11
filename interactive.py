@@ -272,7 +272,7 @@ def _blank_env():
     return {
         "online": None, "redirect": "", "ip": "", "mac": "",
         "ac_ip": "", "ac_name": "", "vlan": "",
-        "portal_host": "", "portal_ok": False, "wifi": "", "ssid": "",
+        "portal_host": "", "portal_ok": False, "wifi": "", "ssid": "", "proxy": False,
     }
 
 
@@ -285,10 +285,11 @@ def _wifi_info(mod):
         r = subprocess.run(["netsh", "wlan", "show", "interfaces"],
                            capture_output=True, timeout=4)
         txt = mod._smart_decode(r.stdout or b"")
-        if "已连接" in txt or "Connected" in txt:
-            info["wifi"] = "已连接"
-        elif "断开" in txt or "Disconnected" in txt:
+        low = txt.lower()
+        if "断开" in txt or "disconnected" in low:
             info["wifi"] = "未连接"
+        elif "已连接" in txt or "connected" in low:
+            info["wifi"] = "已连接"
         m = re.search(r"^\s*SSID\s*[:：]\s*(\S.*)$", txt, re.M)
         if m:
             info["ssid"] = m.group(1).strip()
@@ -297,56 +298,119 @@ def _wifi_info(mod):
     return info["wifi"], info["ssid"]
 
 
-def probe_env(mod):
-    """一次性取全部环境参数。全部自动，不需要用户输入任何东西。
+def _read_wlan(mod):
+    """无线状态 + SSID + 网卡 MAC。
 
-    数据来源：
-      local_ip()             UDP connect 到门户，不发包，拿本机出口 IP
-      local_mac()            netsh wlan show interfaces 取无线网卡物理地址
-      is_online()            204 探测，判断是否已认证
-      current_portal_host()  逐个试 portal_hosts，找活的那个
-      discover_querystring() 访问 204 探测点读 302 Location，
-                             里面的 wlanacip / wlanacname 就是 AC 地址和 AC 名称
+    mod 提供 wlan_info() 时走它 —— 一次 netsh 同时拿到 SSID 和物理地址,
+    比"读 SSID 一次 + 读 MAC 再一次"省掉一次进程启动(约 350ms)。
+    测试里 _wifi_info 被打了桩, 走下面这条老路。
     """
+    fn = getattr(mod, "wlan_info", None)
+    if callable(fn):
+        try:
+            return dict(fn())
+        except Exception:
+            pass
+    wifi, ssid = _wifi_info(mod)
+    return {"connected": wifi, "ssid": ssid, "mac": ""}
+
+
+def probe_env(mod, fresh=False):
+    """一次性取全部环境参数。全部自动, 不需要用户输入任何东西。
+
+    这四件事互相独立, 串行约 1.2 秒, 并发只等最慢的那件(约 0.55 秒) ——
+    双击后到菜单出现的时间, 大头就在这一段:
+
+      无线状态 / SSID / MAC   netsh wlan show interfaces  (~550ms)
+      是否已认证               204 探测                     (~90ms)
+      哪个门户活着             并发试候选门户                (~40ms)
+      本机出口 IP              UDP connect, 不发包            (~0.4ms)
+
+    AC 参数(ac_ip / ac_name / vlan)只在"在校园网但没认证"时能从 302 跳转里
+    拿到; 已在线时 AC 不下发 302, 抓也抓不到, 直接沿用配置里的实测值,
+    顺便省掉 350ms 的无用探测。
+    """
+    import threading
+
     env = _blank_env()
+    out = {}
+    lock = threading.Lock()
 
-    # Wi-Fi 名称（给用户看，确认连的是不是校园网）
-    env["wifi"], env["ssid"] = _wifi_info(mod)
+    def work(key, fn):
+        try:
+            v = fn()
+        except Exception:
+            v = None
+        with lock:
+            out[key] = v
 
-    try:
-        env["online"], env["redirect"] = mod.is_online()
-    except Exception:
+    def _wlan_job():
+        if fresh and callable(getattr(mod, "wlan_info", None)):
+            info = mod.wlan_info(force=True)
+        else:
+            info = _read_wlan(mod)
+        if not info.get("mac"):
+            try:
+                info["mac"] = mod.local_mac()
+            except Exception:
+                pass
+        return info
+
+    def _portal_job():
+        # 体检只想知道"能不能通", 1.2 秒足够(校内门户是局域网, 答不上来就是不可达)。
+        # 真要认证时 try_connect 会用完整超时再探一次。
+        try:
+            return mod.current_portal_host(timeout=0.8)
+        except TypeError:
+            return mod.current_portal_host()
+
+    def _proxy_job():
+        fn = getattr(mod, "proxy_running", None)
+        try:
+            return bool(fn()) if callable(fn) else False
+        except Exception:
+            return False
+
+    _ip_fn = (lambda: mod.local_ip(force=True)) if fresh else mod.local_ip
+    tasks = [("wlan", _wlan_job), ("online", mod.is_online), ("ip", _ip_fn),
+             ("portal", _portal_job), ("proxy", _proxy_job)]
+    threads = [threading.Thread(target=work, args=(k, f), daemon=True) for k, f in tasks]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+
+    wlan = out.get("wlan") or {}
+    env["wifi"] = wlan.get("connected", "") or ""
+    env["ssid"] = wlan.get("ssid", "") or ""
+    env["mac"] = wlan.get("mac", "") or ""
+    env["ip"] = out.get("ip") or ""
+
+    online = out.get("online")
+    if isinstance(online, tuple) and len(online) == 2:
+        env["online"], env["redirect"] = online[0], online[1]
+    else:
         env["online"] = None
 
-    try:
-        env["ip"] = mod.local_ip()
-    except Exception:
-        pass
-    try:
-        env["mac"] = mod.local_mac()
-    except Exception:
-        pass
+    host = out.get("portal")
+    if host:
+        env["portal_host"] = host
+        env["portal_ok"] = True
+    env["proxy"] = bool(out.get("proxy"))
 
-    try:
-        host = mod.current_portal_host()
-        if host:
-            env["portal_host"] = host
-            env["portal_ok"] = True
-    except Exception:
-        pass
-
-    # AC 参数只能从未认证状态下的 302 里拿；已在线时拿不到，沿用配置里的实测值
-    try:
-        qs, _loc = mod.discover_querystring()
-        if qs:
-            p = mod.portal_params_from_qs(qs)
-            env["ip"] = env["ip"] or p.get("wlan_user_ip", "")
-            env["mac"] = env["mac"] or p.get("wlan_user_mac", "")
-            env["ac_ip"] = p.get("wlan_ac_ip", "") or ""
-            env["ac_name"] = p.get("wlan_ac_name", "") or ""
-            env["vlan"] = p.get("vlan", "") or ""
-    except Exception:
-        pass
+    # 只有"在校园网里 + 还没认证"才有 302 可抓
+    if env["online"] is False and env["portal_ok"]:
+        try:
+            qs, _loc = mod.discover_querystring()
+            if qs:
+                p = mod.portal_params_from_qs(qs)
+                env["ip"] = env["ip"] or p.get("wlan_user_ip", "")
+                env["mac"] = env["mac"] or p.get("wlan_user_mac", "")
+                env["ac_ip"] = p.get("wlan_ac_ip", "") or ""
+                env["ac_name"] = p.get("wlan_ac_name", "") or ""
+                env["vlan"] = p.get("vlan", "") or ""
+        except Exception:
+            pass
 
     if not env["ac_ip"]:
         env["ac_ip"] = mod.config.get("wlan_ac_ip", "")
@@ -390,6 +454,12 @@ def show_env(env, cfg=None):
         line("认证门户", "%s  可达" % env.get("portal_host"), "← 自动发现")
     else:
         line("认证门户", red("不可达"), "← 可能不在校园网内")
+
+    if env.get("proxy") and not env.get("portal_ok"):
+        print("")
+        print(yellow("  ! 检测到代理/VPN 正在运行（TUN 虚拟网卡）。"))
+        print(dim("    它会把去校园门户 10.2.255.x 的流量也一起吞掉，所以门户显示不可达。"))
+        print(dim("    认证前先关掉梯子；或者在你的代理规则里把 10.2.255.0/24 设成直连。"))
 
     ac = ""
     if env.get("ac_ip"):
@@ -1093,7 +1163,7 @@ def menu(mod):
         elif choice == "7":
             print("")
             print("  重新探测环境 ...")
-            env = probe_env(mod)
+            env = probe_env(mod, fresh=True)     # 换 WiFi/宿舍后必须绕过缓存
             show_env(env, mod.config)
             apply_env(mod, env)
             try:

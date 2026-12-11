@@ -27,6 +27,26 @@
 - **抓包器（可选）** —— 四层采集，把切 WiFi / 输密码的全过程原文落盘，方便对参数
 - **单文件 exe** —— PyInstaller 打包，解压双击即用，不需要装 Python
 
+### 速度
+
+双击到菜单出来 **约 1.2 秒**（含 exe 解包），其中没有任何一项是白等的：
+
+| 环节 | 做法 |
+|---|---|
+| 不再 `import requests` | 整个 HTTP 层换成标准库 `urllib`，省掉 1.1 秒的 import（urllib3 + ssl + charset_normalizer + certifi） |
+| netsh 只调一次 | 原来"读 SSID"和"读 MAC"各调一次 `netsh wlan show interfaces`（360 + 550 ms）；现在一次解析同时拿 SSID / 状态 / 物理地址 |
+| 五件事并发 | 无线状态、是否已认证、门户可达性、本机 IP、代理检测 同时跑，墙钟只等于最慢的那件 |
+| 已在线就不抓 302 | AC 参数只在"没认证"时才下发的 302 里有，已在线时白跑 4 个探测点（350 ms） |
+| 登录后立刻返回 | 原来是死等 3 秒再验一次外网，改成每 0.35 秒轮询，通了 0.4 秒就返回 |
+| 门户探测分级超时 | 向导体检给 0.8 秒（局域网门户答不上来就是不可达），真要认证时才用完整超时 |
+| 结果带缓存 | Wi-Fi 状态 / 本机 IP 缓存 20 秒，向导、菜单、诊断反复问也不重复调命令 |
+
+实测（同一台机器，`--setup` 走到"已在线"分支）：**4.0 秒 → 1.2 秒**。
+
+> 顺带修掉一个会导致登录失败的真 bug：开着 Clash / OpenVPN 时，去门户的包会走
+> TUN 虚拟网卡，`UDP connect` 猜出来的本机 IP 是 `198.18.0.1` 这种假地址，
+> 报给 AC 之后会话对不上，登录必失败。现在改成解析 `ipconfig` 挑真实无线网卡。
+
 ## 目录结构
 
 ```
@@ -55,12 +75,12 @@ axhu-campusnet/
 
 ### 方式一：下载 exe（Windows，推荐）
 
-**仓库里不放 exe** —— 三个 exe 加起来 39 MB，塞进 git 历史会让每次 clone 都很痛，
+**仓库里不放 exe** —— 三个 exe 加起来 27 MB，塞进 git 历史会让每次 clone 都很痛，
 而且二进制进仓库没法看 diff。发布包统一挂在 Releases：
 
 **<https://github.com/0r4n9ler/axhu-campusnet/releases/latest>**
 
-下载 `AXHU-CampusNet-v1.0.0-win64.zip`（约 39 MB），解压得到：
+下载 `AXHU-CampusNet-v1.0.0-win64.zip`（约 28 MB），解压得到：
 
 ```
 AXHU-CampusNet\
@@ -167,6 +187,7 @@ echo "* * * * * /root/axhu-login.sh --once >/dev/null 2>&1" >> /etc/crontabs/roo
 | `wlan_ac_ip` / `wlan_ac_name` | 认证 AC，**不是**门户 IP。向导从未认证时的 302 跳转里自动抓，换宿舍/教学楼后点菜单 7 重新探测 |
 | `interval` | 守护模式检测间隔，最小 15 秒 |
 | `probe_url` | 204 探测地址，决定能否正确判断"在线" |
+| `probe_timeout` | 探测专用超时（默认 3 秒），比 `timeout` 短，断网时能快点返回。填 0 或删掉就用 `timeout` |
 
 ### 多账号（`profiles.json`）
 
@@ -256,17 +277,53 @@ dr1003({"result":1,"msg":"Portal协议认证成功！"});
 | 每次都被当新设备 | Windows"随机硬件地址" / iPhone"私有无线局域网地址" | **关掉**这两个开关 |
 | 宿舍晚上断网后不恢复 | 认证会话超时 | 用守护模式 / 开机自启 |
 
+### 开了代理 / 梯子会怎样（很重要）
+
+Clash、sing-box、OpenVPN 这类工具会在 `198.18.0.0/15` 上起一块 TUN 虚拟网卡，
+然后把**所有**流量（包括去 `10.2.255.x` 校园门户的）都接管过去。后果有两个：
+
+1. **门户显示不可达**，认证一定失败 —— 因为你的登录请求根本没进学校内网
+2. 更隐蔽的一个：`UDP connect` 猜出来的"本机 IP"变成 `198.18.0.1`，
+   报给 AC 的 `wlan_user_ip` 是假地址，会话对不上 → 门户回"AC认证失败"
+
+程序现在会自己识别这两种情况，在环境体检里直接提示：
+
+```
+认证门户           不可达  ← 可能不在校园网内
+
+  ! 检测到代理/VPN 正在运行（TUN 虚拟网卡）。
+    它会把去校园门户 10.2.255.x 的流量也一起吞掉，所以门户显示不可达。
+    认证前先关掉梯子；或者在你的代理规则里把 10.2.255.0/24 设成直连。
+```
+
+本机 IP 也改成从 `ipconfig` 里挑**真实无线网卡**，虚拟网卡和 `169.254.x` 一律排除，
+所以梯子开着时至少不会把假地址报给 AC。
+
+最省事的做法是把这两条加进代理的直连规则（Clash：`rules` 里加）：
+
+```yaml
+- IP-CIDR,10.2.255.0/24,DIRECT
+- IP-CIDR,10.17.0.0/16,DIRECT
+```
+
+加完重启代理，`axhu_login.py --status` 里"门户可达"就会变成 `10.2.255.26`。
+
 ## 测试
 
 ```bash
 python tests/mock_eportal_test.py       # 协议自测: 起假 ePortal, 14 条断言
 python tests/interactive_test.py        # 交互层自测: 向导/菜单/多账号, 69 条断言
+python tests/fastpath_test.py           # 快路径自测: HTTP层/网卡解析/缓存, 47 条断言
 python tests/daemon_smoke.py            # 守护冒烟: 第 2 轮人为断网, 验证自动重连
 cd capture && python test_capture.py    # 抓包器端到端: 起假 AC + 假门户, 49 条断言
 ```
 
 这些测试**全部本地运行**，不会向学校服务器发包。交互层测试把所有网络函数都
 换成 stub，连 `netsh wlan` 都不调，所以在没有校园网的机器上也能跑绿。
+
+`fastpath_test.py` 专门覆盖速度相关的那几处改动，避免以后改回去：`requests`
+是否又溜回源码、`ipconfig` 里 TUN/链路本地地址是否被排除、MAC 命中配置时是否
+真的不调 `netsh`、缓存是否生效、HTTP 层 302 是否仍不跟随、4xx 是否当响应返回。
 
 `tests/verify_against_capture.py` 需要一份真实抓包样本才能逐参数比对：
 

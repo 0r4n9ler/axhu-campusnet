@@ -1,6 +1,7 @@
 {
   "_说明": "双击 axhu_login.exe 走一遍向导会自动生成 config.json，一般不需要手改这个文件。",
   "_说明2": "wlan_ac_ip / wlan_ac_name 留空表示自动探测；换宿舍或教学楼后菜单 7 会重新抓。",
+  "_说明3": "probe_timeout 是探测专用超时(秒)，比 timeout 短是为了断网时能快速返回。",
 
   "username": "你的手机号(11位)",
   "password": "你的校园网密码",
@@ -25,6 +26,7 @@
   "interval": 30,
   "probe_url": "http://connect.rom.miui.com/generate_204",
   "probe_expect_status": 204,
+  "probe_timeout": 3,
   "fallback_probe": "https://www.baidu.com/",
   "timeout": 4,
   "max_backoff": 300,

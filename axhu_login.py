@@ -22,11 +22,15 @@ AXHU 校园网自动认证 (安徽新华学院 / 锐捷 ePortal Web 认证)
   python axhu_login.py --daemon --debug  # 打印每次请求细节
   配置: 同目录 config.json (见 config.example.json), 或环境变量覆盖
 
-依赖: requests  (pip install requests)
+依赖: 无。纯标准库 (urllib / socket / subprocess), Python 3.8+ 直接跑。
+      早年版本用 requests, 但它会把 urllib3 + ssl + charset_normalizer + certifi
+      全拉进来, 单文件 exe 每次启动光 import 就 1.2 秒 —— 双击后等到菜单弹出
+      要三秒多, 所以整个 HTTP 层改成了 urllib, 顺带不再需要 pip install。
 仅供个人在自己账号上减少重复登录操作使用, 请遵守学校网络管理规定。
 """
 
 import argparse
+import http.cookiejar
 import json
 import os
 import random
@@ -34,15 +38,13 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from urllib.parse import urlencode, urlparse, parse_qs, unquote
-
-try:
-    import requests
-except ImportError:
-    sys.stderr.write("缺少依赖 requests, 请先执行: pip install requests\n")
-    sys.exit(2)
 
 def _ensure_utf8_console():
     """让 exe 的中文输出不乱码。
@@ -130,6 +132,7 @@ DEFAULTS = {
     "interval": 30,                    # 守护模式检测间隔(秒), 最小 15
     "probe_url": "http://connect.rom.miui.com/generate_204",
     "probe_expect_status": 204,
+    "probe_timeout": 3,                # 探测专用超时(比认证超时短), 断网时快速返回
     "fallback_probe": "https://www.baidu.com/",
     "timeout": 4,
     "max_backoff": 300,
@@ -142,6 +145,115 @@ CARRIER_SUFFIX = {"telecom": "telecom", "mobile": "mobile", "unicom": "unicom", 
 # 实测抓到的浏览器 UA (Edge 158), 与真实登录一致, 避免被门户判定为异常客户端
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0")
+
+# ---------------------------------------------------------------- HTTP 层
+# 只用标准库。语义刻意对齐 requests 的几个用法:
+#   .status_code / .headers(大小写不敏感) / .text / .url
+#   4xx/5xx 当正常响应返回(不抛), 只有连不上/超时才抛 HttpError
+#   allow_redirects=False 时把 302 也当响应返回, Location 头照读
+
+
+class HttpError(Exception):
+    """连接失败 / 超时 / DNS 失败。等价 requests.RequestException。"""
+
+
+class Response(object):
+    __slots__ = ("status_code", "headers", "content", "url")
+
+    def __init__(self, status_code, headers, content, url):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.content = content or b""
+        self.url = url
+
+    @property
+    def text(self):
+        # ePortal 基本是 UTF-8, 少数网关回 GBK
+        for enc in ("utf-8", "gbk"):
+            try:
+                return self.content.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return self.content.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """禁止跟随跳转。返回 None 会让 urllib 抛 HTTPError, 被 _open 兜成普通响应。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _make_opener(follow):
+    """每个 opener 带自己的 cookie jar(等价 requests.Session 的 cookies)。"""
+    handlers = [urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())]
+    if not follow:
+        handlers.append(_NoRedirect())
+    return urllib.request.build_opener(*handlers)
+
+
+_OPENER_FOLLOW = _make_opener(True)
+_OPENER_NO_FOLLOW = _make_opener(False)
+
+
+def _open(url, data=None, timeout=None, allow_redirects=False, headers=None):
+    if timeout is None:
+        timeout = config.get("timeout", 4)
+    if isinstance(data, dict):
+        data = urlencode(data).encode("utf-8")
+    elif isinstance(data, str):
+        data = data.encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers or {})
+    opener = _OPENER_FOLLOW if allow_redirects else _OPENER_NO_FOLLOW
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return Response(r.status, r.headers, r.read(), r.geturl())
+    except urllib.error.HTTPError as e:
+        # 302 / 404 / 500 都当正常响应交出, 让调用方自己判状态码
+        try:
+            body = e.read()
+        except Exception:
+            body = b""
+        return Response(e.code, e.headers, body, url)
+    except (urllib.error.URLError, socket.timeout, OSError, ValueError) as e:
+        raise HttpError(str(e))
+
+
+def http_get(url, timeout=None, allow_redirects=False, headers=None):
+    return _open(url, None, timeout, allow_redirects, headers)
+
+
+def http_post(url, data, timeout=None, allow_redirects=False, headers=None):
+    return _open(url, data, timeout, allow_redirects, headers)
+
+
+# ---------------------------------------------------------------- 并发
+def parallel(jobs, wait=15.0):
+    """并发跑一组 (key, fn), 返回 {key: 结果}; 抛异常或超时的记 None。
+
+    这些探测彼此独立(读网卡 / 打 204 / 试门户), 串行要几秒, 并发只等最慢那件。
+    """
+    out = {}
+    lock = threading.Lock()
+
+    def run(k, fn):
+        try:
+            v = fn()
+        except Exception:
+            v = None
+        with lock:
+            out[k] = v
+
+    ts = [threading.Thread(target=run, args=(k, f), daemon=True) for k, f in jobs]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(wait)
+    return out
+
 
 # ---------------------------------------------------------------- 日志
 def log(msg, level="INFO"):
@@ -226,17 +338,126 @@ def portal_base(host=None):
 
 
 # ---------------------------------------------------------------- 网络探测
-def local_ip():
-    """取本机在校园网出口上的 IPv4 (不实际发包)"""
+# 虚拟 / 代理网卡: 开了 Clash、OpenVPN、VirtualBox 时这些会出现,
+# 它们的 IP 绝对不能当 wlan_user_ip 报给 AC
+_ADAPTER_SKIP = ("vmware", "virtualbox", "vethernet", "tap", "loopback", "bluetooth",
+                 "meta", "hyper-v", "docker", "wsl", "teredo", "isatap", "openvpn")
+
+
+def _bad_ip(ip):
+    """链路本地 / 回环 / TUN 基准测试网段(198.18.0.0/15) 都不是真实校园网地址。"""
+    if not ip:
+        return True
+    if ip.startswith(("127.", "169.254.", "0.", "255.")):
+        return True
+    if ip.startswith("198.18.") or ip.startswith("198.19."):
+        return True
+    return False
+
+
+def adapters():
+    """解析 ipconfig, 返回每块网卡的 name / ip / mac / gw / virtual。
+
+    为什么不靠 UDP connect 猜: 开了 Clash 这类 TUN 代理后, 去门户的包会被
+    路由进虚拟网卡, 猜出来的是 198.18.0.1 —— 而 ePortal 要求 wlan_user_ip
+    就是无线网卡自己的 IP, 报错地址 AC 找不到你的会话, 登录直接失败。
+    """
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.5)
-        s.connect((config["portal_hosts"][0], config.get("portal_port", 801)))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except OSError:
-        return ""
+        r = subprocess.run(["ipconfig"], capture_output=True, timeout=8)
+        txt = _smart_decode(r.stdout or b"")
+    except Exception:
+        return []
+
+    items, cur = [], None
+    for raw in txt.splitlines():
+        if not raw.strip():
+            continue
+        head = raw.rstrip()
+        starts_new = raw[:1] not in (" ", "\t") and head.endswith(":") and len(head) > 4
+        if starts_new:
+            name = head.rstrip(":")
+            if "适配器" in name or "adapter" in name.lower():
+                low = name.lower()
+                cur = {"name": name, "ip": "", "mac": "", "gw": "",
+                       "virtual": any(k in low for k in _ADAPTER_SKIP)}
+                items.append(cur)
+            else:
+                cur = None
+            continue
+        if cur is None:
+            continue
+        if not cur["ip"]:
+            m = re.search(r"IPv4[^:：]*[:：]\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})", raw)
+            if m:
+                cur["ip"] = m.group(1)
+                continue
+        if not cur["mac"]:
+            m = re.search(r"(?:物理地址|Physical Address)[^:：]*[:：]\s*([0-9a-fA-F-]{11,})",
+                          raw, re.I)
+            if m:
+                cur["mac"] = normalize_mac(m.group(1))
+                continue
+        if not cur["gw"]:
+            m = re.search(r"(?:默认网关|Default Gateway)[^:：]*[:：]\s*"
+                          r"([0-9]{1,3}(?:\.[0-9]{1,3}){3})", raw, re.I)
+            if m:
+                cur["gw"] = m.group(1)
+    return items
+
+
+_IP_CACHE = {"at": 0.0, "val": ""}
+
+
+def proxy_running():
+    """检测是否有 TUN 型代理(Clash / sing-box / OpenVPN)在跑。
+
+    它们在 198.18.0.0/15 上起虚拟网卡, 把去门户的流量也吞了 ——
+    表现就是"外网通, 但校园网门户不可达", 认证必然失败。
+    """
+    for a in adapters():
+        if a["ip"].startswith(("198.18.", "198.19.")) or (
+                a["virtual"] and a["gw"] and a["ip"]):
+            return True
+    return False
+
+
+def local_ip(force=False):
+    """本机在校园网里的 IPv4。优先无线网卡, 其次有线, 都排除虚拟网卡。"""
+    now = time.time()
+    if not force and _IP_CACHE["val"] and now - _IP_CACHE["at"] < 20:
+        return _IP_CACHE["val"]
+
+    cands = [a for a in adapters() if a["ip"] and not _bad_ip(a["ip"])]
+
+    def is_wlan(a):
+        low = a["name"].lower()
+        return ("无线" in a["name"]) or ("wlan" in low) or ("wi-fi" in low) or ("wireless" in low)
+
+    pick = ""
+    for group in ([a for a in cands if is_wlan(a) and not a["virtual"]],
+                  [a for a in cands if is_wlan(a)],
+                  [a for a in cands if not a["virtual"] and a["gw"]],
+                  [a for a in cands if not a["virtual"]],
+                  cands):
+        if group:
+            pick = group[0]["ip"]
+            break
+
+    if not pick:
+        # 最后兜底: UDP connect 拿出口 IP, 但要排掉 TUN 假网段
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.5)
+            s.connect((config["portal_hosts"][0], config.get("portal_port", 801)))
+            ip = s.getsockname()[0]
+            s.close()
+            pick = "" if _bad_ip(ip) else ip
+        except OSError:
+            pick = ""
+
+    _IP_CACHE["at"] = now
+    _IP_CACHE["val"] = pick
+    return pick
 
 
 def _smart_decode(raw):
@@ -257,31 +478,63 @@ def normalize_mac(s):
     return h.upper() if len(h) == 12 else ""
 
 
-def local_mac():
-    """取本机 MAC。
-    优先取 WLAN 网卡(真实抓包里 wlan_user_mac 就是 WLAN 网卡的 MAC),
-    多网卡机器上 uuid.getnode() 取到的不一定是无线网卡, 所以不能只靠它。
+_WLAN_CACHE = {"at": 0.0, "val": None}
+_WLAN_TTL = 20.0
+
+
+def wlan_info(force=False):
+    """一次 netsh 同时取 连接状态 / SSID / 网卡物理地址, 带 20 秒缓存。
+
+    为什么要合并: 原来向导的 _wifi_info() 调一次 netsh(约 360ms),
+    local_mac() 又调一次(约 550ms), 白白多花 900ms, 而这两次输出完全
+    是同一条命令的结果。双击 exe 后等的就是这段时间。
+
+    为什么要缓存: 同一次运行里向导 / 菜单 / 诊断信息会反复问同样的问题,
+    而 Wi-Fi 状态在几秒内不会变。换网卡或切 WiFi 时用 force=True 重取。
     """
-    # 1) netsh wlan show interfaces -> 物理地址
+    now = time.time()
+    if not force and _WLAN_CACHE["val"] is not None and now - _WLAN_CACHE["at"] < _WLAN_TTL:
+        return _WLAN_CACHE["val"]
+
+    val = {"connected": "", "ssid": "", "mac": ""}
     try:
         r = subprocess.run(["netsh", "wlan", "show", "interfaces"],
                            capture_output=True, timeout=6)
         txt = _smart_decode(r.stdout or b"")
-        m = re.search(r"物理地址\s*[:：]\s*([0-9a-fA-F:-]{11,})", txt)
+        # netsh 的输出语言跟着系统区域走: 中文系统是"已连接", 英文系统是
+        # "State : connected"。注意 disconnected 里含 connected, 必须先判断开。
+        low = txt.lower()
+        if "断开" in txt or "disconnected" in low:
+            val["connected"] = "未连接"
+        elif "已连接" in txt or "connected" in low:
+            val["connected"] = "已连接"
+        m = re.search(r"^\s*SSID\s*[:：]\s*(\S.*)$", txt, re.M)
         if m:
-            mac = normalize_mac(m.group(1))
-            if mac:
-                return mac
+            val["ssid"] = m.group(1).strip()
+        m = re.search(r"(?:物理地址|Physical address)\s*[:：]\s*([0-9a-fA-F:-]{11,})",
+                      txt, re.I)
+        if m:
+            val["mac"] = normalize_mac(m.group(1))
     except Exception:
         pass
-    # 2) wmic 兜底
+
+    if not val["mac"]:
+        val["mac"] = _mac_fallback()
+
+    _WLAN_CACHE["at"] = now
+    _WLAN_CACHE["val"] = val
+    return val
+
+
+def _mac_fallback():
+    """无线网卡没给出 MAC 时的兜底: wmic -> uuid.getnode()"""
     try:
         r = subprocess.run(["wmic", "nic", "where", "NetEnabled=true",
                             "get", "MACAddress,NetConnectionID", "/format:csv"],
                            capture_output=True, timeout=8)
         txt = _smart_decode(r.stdout or b"")
         for line in txt.splitlines():
-            if "WLAN" in line.upper() or "Wi-Fi" in line:
+            if "WLAN" in line.upper() or "WI-FI" in line.upper():
                 m = re.search(r"([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}", line)
                 if m:
                     mac = normalize_mac(m.group(0))
@@ -289,7 +542,6 @@ def local_mac():
                         return mac
     except Exception:
         pass
-    # 3) 最后兜底
     try:
         import uuid
         return normalize_mac("%012x" % uuid.getnode())
@@ -297,11 +549,26 @@ def local_mac():
         return ""
 
 
+def local_mac():
+    """本机 WLAN 网卡 MAC, 认证要的格式(大写无分隔)。
+
+    配了 wlan_user_mac 就直接用配置, 连 netsh 都不用调 —— 老用户第一次
+    跑完向导就把它写进 config 了, 之后启动是 0 毫秒。
+    """
+    fixed = config.get("wlan_user_mac") or ""
+    if fixed:
+        mac = normalize_mac(fixed)
+        if mac and mac != "000000000000":
+            return mac
+    return wlan_info()["mac"]
+
+
 def is_online():
-    """204 探测 + HTTPS 兜底, 任一通过即视为在线"""
+    """204 探测 + 兜底, 任一通过即视为在线"""
+    t = config.get("probe_timeout") or config["timeout"]
     try:
-        r = requests.get(config["probe_url"], timeout=config["timeout"],
-                         allow_redirects=False, headers={"User-Agent": "Mozilla/5.0"})
+        r = http_get(config["probe_url"], timeout=t,
+                     headers={"User-Agent": "Mozilla/5.0"})
         if r.status_code == config.get("probe_expect_status", 204):
             return True, ""
         # 302 到认证页 / 返回 WISP XML 都说明被劫持
@@ -311,30 +578,56 @@ def is_online():
             body = r.text[:400]
             m = re.search(r"(http://[^\s\"'<>]+)", body)
             return False, m.group(1) if m else ""
-    except requests.RequestException:
+    except HttpError:
         pass
     try:
-        r = requests.get(config["fallback_probe"], timeout=config["timeout"],
-                         headers={"User-Agent": "Mozilla/5.0"})
+        r = http_get(config["fallback_probe"], timeout=t,
+                     headers={"User-Agent": "Mozilla/5.0"})
         return (r.status_code == 200), ""
-    except requests.RequestException:
+    except HttpError:
         return False, ""
 
 
-def portal_reachable(host=None):
+def portal_reachable(host=None, timeout=None):
     """门户主机能否连上, 判断是否真的在校园网里"""
     base = portal_base(host)
     try:
-        r = requests.get(base + "/", timeout=config["timeout"], allow_redirects=False,
-                         headers={"User-Agent": "Mozilla/5.0"})
+        r = http_get(base + "/", timeout=timeout or config.get("probe_timeout") or config["timeout"],
+                     headers={"User-Agent": "Mozilla/5.0"})
         return r.status_code < 500
-    except requests.RequestException:
+    except HttpError:
         return False
 
 
-def current_portal_host():
-    for h in config["portal_hosts"]:
-        if portal_reachable(h):
+def current_portal_host(timeout=None):
+    """并发试各个候选门户, 谁先答应用谁。
+
+    串行最多要等 N×超时; 并发后墙钟只等于最慢的那个 —— 换校区门户 IP 变了时
+    体感差别很明显。timeout 用于"只想显示状态"的场景(如向导的环境体检),
+    给 1 秒就够: 校内门户是局域网, 答不上来基本就是不可达。
+    """
+    hosts = list(config["portal_hosts"])
+    if not hosts:
+        return None
+    if len(hosts) == 1:
+        return hosts[0] if portal_reachable(hosts[0], timeout) else None
+
+    result = {}
+
+    def _probe(h):
+        try:
+            if portal_reachable(h, timeout):
+                result[h] = True
+        except Exception:
+            pass
+
+    ts = [threading.Thread(target=_probe, args=(h,), daemon=True) for h in hosts]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=(timeout or config.get("probe_timeout") or config["timeout"]) + 1.5)
+    for h in hosts:                      # 保持配置里的优先级
+        if result.get(h):
             return h
     return None
 
@@ -358,7 +651,19 @@ def grab_querystring(location):
 
 
 def discover_querystring():
-    """主动访问 http 探测点, 读 302 Location 拿认证参数"""
+    """主动访问 http 探测点, 读 302 Location 拿认证参数。
+
+    只在"未认证"时才有意义 —— 已在线时探测点返回 204, 四个探测点会白跑
+    四趟(约 350ms), 所以先花 90ms 判一次在线, 在线就直接返回空。
+    认证前的典型耗时: 第一个探测点命中 302, 一次请求就够。
+    """
+    try:
+        online, _ = is_online()
+        if online:
+            return "", ""
+    except Exception:
+        pass
+
     probes = []
     for p in (config.get("probe_url"), config.get("fallback_probe"),
               "http://connect.rom.miui.com/generate_204", "http://www.baidu.com/"):
@@ -366,9 +671,9 @@ def discover_querystring():
             probes.append(p)
     for probe in probes:
         try:
-            r = requests.get(probe, timeout=config["timeout"], allow_redirects=False,
-                             headers={"User-Agent": "Mozilla/5.0"})
-        except requests.RequestException:
+            r = http_get(probe, timeout=config.get("probe_timeout") or config["timeout"],
+                         headers={"User-Agent": "Mozilla/5.0"})
+        except HttpError:
             continue
         loc = r.headers.get("Location", "")
         qs = grab_querystring(loc)
@@ -451,11 +756,10 @@ def login_get(host, qs, debug=False):
     if debug:
         log("GET %s" % url.replace(config["password"], "******"), "DEBUG")
     try:
-        r = requests.get(url, timeout=config["timeout"],
-                         headers={"User-Agent": UA,
-                                  "Referer": "http://%s/" % config.get("hijack_host", host)},
-                         allow_redirects=False)
-    except requests.RequestException as e:
+        r = http_get(url, timeout=config["timeout"],
+                     headers={"User-Agent": UA,
+                              "Referer": "http://%s/" % config.get("hijack_host", host)})
+    except HttpError as e:
         return False, "GET 请求失败: %s" % e
     ok, msg = parse_result(r.text)
     if debug:
@@ -478,16 +782,31 @@ def login_post(host, qs, debug=False):
     url = portal_base(host) + "/InterFace.do?method=login"
     if debug:
         log("POST %s queryString=%s" % (url, qs), "DEBUG")
+    hdrs = {
+        "User-Agent": UA,
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "Referer": "http://%s/" % config.get("hijack_host", host),
+    }
     try:
-        s = requests.Session()
-        s.headers.update({
-            "User-Agent": UA,
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Referer": "http://%s/" % config.get("hijack_host", host),
-        })
-        s.get(portal_base(host) + "/?c=Portal&a=index", timeout=config["timeout"])
-        r = s.post(url, data=data, timeout=config["timeout"])
-    except requests.RequestException as e:
+        # 独立 cookie 罐(等价 requests.Session): 先访问门户首页拿 JSESSIONID
+        opener = _make_opener(True)
+        try:
+            with opener.open(urllib.request.Request(
+                    portal_base(host) + "/?c=Portal&a=index", headers=hdrs),
+                    timeout=config["timeout"]) as fp:
+                fp.read()
+        except Exception:
+            pass                          # 拿不到 cookie 也继续, 很多部署不校验
+        body = urlencode(data).encode("utf-8")
+        with opener.open(urllib.request.Request(url, data=body, headers=hdrs),
+                         timeout=config["timeout"]) as fp:
+            r = Response(fp.status, fp.headers, fp.read(), url)
+    except urllib.error.HTTPError as e:
+        try:
+            r = Response(e.code, e.headers, e.read(), url)
+        except Exception:
+            return False, "POST 请求失败: HTTP %s" % e.code
+    except (urllib.error.URLError, socket.timeout, OSError) as e:
         return False, "POST 请求失败: %s" % e
     ok, msg = parse_result(r.text)
     if debug:
@@ -517,18 +836,35 @@ def do_login(debug=False):
 
 
 def verify_after_login(wait=3):
-    time.sleep(wait)
-    ok, _ = is_online()
-    return ok
+    """认证后确认外网真的通了。
+
+    原来是死等 wait 秒再探一次 —— 每次登录成功都要白等 3 秒。改成
+    每 0.35 秒探一次, 一通立刻返回: 顺利时 ~0.4 秒就进门, 只有真没通
+    才熬满 wait 秒(和原来一样)。
+    """
+    deadline = time.time() + wait
+    while True:
+        try:
+            ok, _ = is_online()
+        except Exception:
+            ok = False
+        if ok:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.35)
 
 
 # ---------------------------------------------------------------- 命令
 def cmd_status():
-    ip = local_ip()
-    online, loc = is_online()
-    host = current_portal_host()
+    # 四项互不依赖, 并发跑: 串行在门户不可达时要等 3+3+ 秒
+    r = parallel([("ip", local_ip), ("online", is_online),
+                  ("host", current_portal_host), ("mac", local_mac)])
+    ip = r.get("ip") or ""
+    online, loc = (r.get("online") or (False, ""))
+    host = r.get("host")
     print("本机 IPv4      : %s" % (ip or "(未取到)"))
-    print("本机 MAC       : %s" % (local_mac() or "(未取到)"))
+    print("本机 MAC       : %s" % (r.get("mac") or "(未取到)"))
     print("外网可达       : %s" % ("是" if online else "否"))
     if loc:
         print("重定向地址     : %s" % loc)
@@ -622,12 +958,11 @@ def replay(request_dict, debug=False):
         log("REPLAY %s %s" % (request_dict["method"], show), "DEBUG")
     try:
         if request_dict["method"] == "POST":
-            r = requests.post(url, data=(request_dict.get("data") or ""),
-                              headers=headers, timeout=config["timeout"], allow_redirects=False)
+            r = http_post(url, (request_dict.get("data") or ""), timeout=config["timeout"],
+                          headers=headers)
         else:
-            r = requests.get(url, headers=headers, timeout=config["timeout"],
-                             allow_redirects=False)
-    except requests.RequestException as e:
+            r = http_get(url, headers=headers, timeout=config["timeout"])
+    except HttpError as e:
         return False, "请求失败: %s" % e
     if debug:
         log("REPLAY 响应 %s: %s" % (r.status_code, r.text[:300]), "DEBUG")
