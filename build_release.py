@@ -6,15 +6,19 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 OUT = ROOT / "release" / "AXHU-CampusNet"
+VERSION = "1.0.0"
+ZIP = ROOT / "release" / ("AXHU-CampusNet-v%s-win64.zip" % VERSION)
 
 # --- 文本模板 --------------------------------------------------------------
 
@@ -334,6 +338,12 @@ def main() -> int:
 
     print("复制配置:")
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
+    # 发布版必须干净: 账号 / 密码 / 运营商 / 本机 MAC 一律清空,
+    # 只保留校园网侧的公共参数 (门户候选 / AC 地址与名称 / 探测地址)。
+    # 账号为空会让首次双击直接进配置向导, 不会拿打包者自己的账号去登录。
+    for k in ("username", "password", "carrier", "wlan_user_mac", "service"):
+        if k in cfg:
+            cfg[k] = ""
     cfg.setdefault("log_file", "axhu_login.log")
     # 发布版把日志路径改成相对, 免得写死原机器路径
     cfg["log_file"] = "axhu_login.log"
@@ -362,6 +372,29 @@ def main() -> int:
     print("\n发布包: %s" % OUT)
     print("文件数: %d    总大小: %.1f MB" % (
         len([f for f in OUT.rglob("*") if f.is_file()]), total / 1048576))
+
+    # 打 zip: 解压出来是 AXHU-CampusNet/ 一个文件夹, 不会把文件撒一地
+    ZIP.parent.mkdir(parents=True, exist_ok=True)
+    if ZIP.exists():
+        ZIP.unlink()
+    with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for f in sorted(OUT.rglob("*")):
+            if f.is_file():
+                z.write(f, "%s/%s" % (OUT.name, f.relative_to(OUT).as_posix()))
+
+    h = hashlib.sha256()
+    with open(ZIP, "rb") as fp:
+        for chunk in iter(lambda: fp.read(1048576), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+
+    print("\nzip: %s" % ZIP)
+    print("体积: %.1f MB" % (ZIP.stat().st_size / 1048576))
+    print("SHA256: %s" % digest)
+    # 必须用 \n 而不是平台默认换行: CRLF 会让 sha256sum 把文件名带成 "xxx.zip\r"
+    with open(ZIP.parent / (ZIP.name + ".sha256"), "w", encoding="ascii", newline="\n") as f:
+        f.write("%s  %s\n" % (digest, ZIP.name))
+    print("校验: %s.sha256" % ZIP.name)
     return 0
 
 

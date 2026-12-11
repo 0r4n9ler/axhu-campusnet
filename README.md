@@ -7,6 +7,11 @@
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20OpenWrt-lightgrey)]()
 [![License](https://img.shields.io/badge/license-MIT-green)]()
+[![Release](https://img.shields.io/github/v/release/0r4n9ler/axhu-campusnet?label=download&color=brightgreen)](https://github.com/0r4n9ler/axhu-campusnet/releases/latest)
+
+> **不想装 Python：直接下 exe** ——
+> [**⬇ AXHU-CampusNet-v1.0.0-win64.zip**](https://github.com/0r4n9ler/axhu-campusnet/releases/latest)
+> 解压 → 双击 `axhu_login.exe` → 填账号密码运营商，结束。
 
 ---
 
@@ -48,7 +53,33 @@ axhu-campusnet/
 
 ## 快速开始
 
-### 第一次使用（只有 3 个问题）
+### 方式一：下载 exe（Windows，推荐）
+
+**仓库里不放 exe** —— 三个 exe 加起来 39 MB，塞进 git 历史会让每次 clone 都很痛，
+而且二进制进仓库没法看 diff。发布包统一挂在 Releases：
+
+**<https://github.com/0r4n9ler/axhu-campusnet/releases/latest>**
+
+下载 `AXHU-CampusNet-v1.0.0-win64.zip`（约 39 MB），解压得到：
+
+```
+AXHU-CampusNet\
+├── axhu_login.exe        ← 双击这个
+├── axhu_daemon.exe          无控制台的同一程序，只给计划任务用（双击没反应是正常的）
+├── axhu_capture.exe         抓包器，一般用不到
+├── 0-首次配置向导.bat        重跑向导，等同 axhu_login.exe --setup
+├── 1-检查状态.bat  …  8 号   高级操作用，平时双击 exe 就够
+├── config.json              向导会自动写（发布包里是空账号，不会带别人的账号）
+├── install_startup.ps1      开机自启脚本，被 4、5 号 bat 调用
+└── 使用说明.txt  docs\      离线说明与调研报告
+```
+
+发布包里的 `config.json` 账号密码是**空的**，所以第一次运行一定会进向导。
+
+> SHA256 校验值随包附带：`AXHU-CampusNet-v1.0.0-win64.zip.sha256`
+> 想核对就 `certutil -hashfile AXHU-CampusNet-v1.0.0-win64.zip SHA256`。
+
+#### 第一次使用（只有 3 个问题）
 
 连上校园网 WiFi（`AXHU-Student` 或宿舍有线），双击 `axhu_login.exe`，跟着走：
 
@@ -86,9 +117,9 @@ axhu-campusnet/
 
 ### 方式二：源码跑（任意平台）
 
-```bash
-pip install requests
+**无第三方依赖**，标准库跑完，Python 3.8+ 即可，不用 `pip install` 任何东西：
 
+```bash
 python axhu_login.py                    # 双击等价：首次走向导，之后进菜单
 python axhu_login.py --setup            # 强制重跑向导（换账号/换运营商）
 python axhu_login.py --status           # 体检: 本机IP / 门户可达 / 是否在线
@@ -252,22 +283,32 @@ python tests/verify_against_capture.py
 ## 打包 exe
 
 ```bash
-pip install pyinstaller pillow
+pip install pyinstaller pillow     # 只有打包需要，运行不需要
 
 # 有控制台版：双击进向导/菜单
-python -m PyInstaller --onefile --console --name axhu_login ^
-    --hidden-import interactive --icon assets/axhu_login.ico axhu_login.py
+python -m PyInstaller --onefile --console --name axhu_login \
+    --hidden-import interactive --icon assets/axhu_login.ico \
+    --distpath dist --workpath build --noconfirm axhu_login.py
 
 # 无控制台版：只给计划任务用，无参数时直接进守护，不会卡菜单
-python -m PyInstaller --onefile --noconsole --name axhu_daemon ^
-    --hidden-import interactive --icon assets/axhu_login.ico axhu_login.py
+python -m PyInstaller --onefile --noconsole --name axhu_daemon \
+    --hidden-import interactive --icon assets/axhu_login.ico \
+    --distpath dist --workpath build --noconfirm axhu_login.py
 
 # 抓包器
-python -m PyInstaller --onefile --console --name axhu_capture ^
-    --icon assets/axhu_capture.ico capture/axhu_capture.py
+python -m PyInstaller --onefile --console --name axhu_capture \
+    --icon assets/axhu_capture.ico --paths . \
+    --distpath dist --workpath build --noconfirm capture/axhu_capture.py
 
-python build_release.py      # 组装发布包: exe + 启动器 + 文档
+python build_release.py      # 组装发布包 + 打 zip + 出 SHA256
 ```
+
+`build_release.py` 会做三件容易忘的事：
+
+1. 把 `config.json` 里的**账号 / 密码 / 运营商 / 本机 MAC 清空**再放进发布包
+   —— 发布版绝不能带打包者自己的凭据，空账号会让首次运行稳定进向导
+2. 生成 GBK 编码的 `.bat`、带 UTF-8 BOM 的 `.ps1`（否则中文必乱）
+3. 输出 `release/AXHU-CampusNet-v1.0.0-win64.zip` 和同名 `.sha256`
 
 `--hidden-import interactive` 建议显式加上。`interactive` 是在 `main()` 里延迟
 import 的（避免和主模块循环引用），PyInstaller 静态分析通常能扫到，但加一行更保险。
